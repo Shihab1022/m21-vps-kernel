@@ -1,0 +1,198 @@
+name: Build Galaxy M21 Droidspaces Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_backports:
+        description: "Optional: apply 4.14 backports (only needed for systemd 258+ or unprivileged containers)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout user repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex patch pkg-config git curl tar xz-utils zip unzip \
+            cpio rsync kmod perl python3 python-is-python3 libssl-dev \
+            libelf-dev pahole libncurses-dev zlib1g-dev libyaml-dev \
+            lz4 zstd device-tree-compiler libarchive-tools gcc-aarch64-linux-gnu
+
+      - name: Download Neutron Clang toolchain
+        run: |
+          mkdir -p "$HOME/toolchains/neutron-clang"
+          cd "$HOME/toolchains/neutron-clang"
+          curl -LO "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman"
+          chmod +x antman
+          bash antman -S
+          bash antman --patch=glibc
+
+      - name: Clone kernel source and Droidspaces patches
+        run: |
+          git clone --filter=blob:none -b AOSP \
+            https://github.com/Exynos9611Development/android_kernel_samsung_universal9611.git kernel
+          cd kernel
+          if git cat-file -e 23f87fb36310^{commit} 2>/dev/null; then
+            git checkout 23f87fb36310
+          else
+            echo "Commit 23f87fb36310 not on tip; staying on AOSP HEAD:"
+            git log -1 --oneline
+          fi
+          cd ..
+          git clone --depth=1 https://github.com/ravindu644/Droidspaces-OSS.git
+          git clone --depth=1 https://github.com/Droidspaces/droidspaces-backports.git
+
+      - name: Apply Droidspaces kernel patches
+        run: |
+          cd kernel
+          for p in ../Droidspaces-OSS/Documentation/resources/kernel-patches/non-GKI/*.patch; do
+            echo "Checking patch: $p"
+            if [[ "$p" == *"xt_qtaguid"* ]] && [ ! -f "net/netfilter/xt_qtaguid.c" ]; then
+              echo "Skipping xt_qtaguid patch (xt_qtaguid not present in this 4.14.364 tree)."
+              continue
+            fi
+            if patch -p1 --dry-run -s < "$p" >/dev/null 2>&1; then
+              patch -p1 < "$p"
+              echo "Applied: $p"
+            elif patch -p1 -R --dry-run -s < "$p" >/dev/null 2>&1; then
+              echo "Already applied: $p"
+            else
+              echo "WARNING: Could not apply $p cleanly; skipping."
+            fi
+          done
+
+          if [ "${{ inputs.enable_backports }}" = "true" ]; then
+            echo "=== Probing kernel for 4.14 backports ==="
+            bash ../droidspaces-backports/tools/probe-kernel.sh . || true
+            git config user.name "M21 Builder"
+            git config user.email "builder@users.noreply.github.com"
+            for p in ../droidspaces-backports/kernel-4.14-series/00*.patch; do
+              echo "Applying $p"
+              git am "$p" || { git am --abort; echo "Skipped/conflict on $p"; }
+            done
+          fi
+
+      - name: Convert stock config and enable Droidspaces/Docker options
+        run: |
+          cd kernel
+          python3 - << 'PY'
+          raw = open("../m21_stock_config.txt", "rb").read()
+          if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff") or b"\x00" in raw[:200]:
+              txt = raw.decode("utf-16")
+          else:
+              txt = raw.decode("utf-8-sig")
+          txt = txt.replace("\r\n", "\n").replace("\r", "\n")
+          open(".config", "w", encoding="utf-8", newline="\n").write(txt)
+          PY
+
+          chmod +x scripts/config
+
+          # Mark build clearly in uname -a
+          ./scripts/config --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-openela-droidspaces"
+
+          # Step A: Enable core/parent container & networking options
+          ./scripts/config \
+            --enable SYSVIPC \
+            --enable POSIX_MQUEUE \
+            --enable IPC_NS \
+            --enable USER_NS \
+            --enable FHANDLE \
+            --enable CGROUP_DEVICE \
+            --enable CGROUP_PIDS \
+            --enable CGROUP_NET_PRIO \
+            --enable BRIDGE \
+            --enable NETFILTER_XT_MATCH_ADDRTYPE \
+            --enable MACVLAN \
+            --enable IP6_NF_NAT \
+            --enable NF_NAT_IPV6 \
+            --enable NF_TABLES \
+            --enable NETFILTER_XT_MATCH_MULTIPORT \
+            --enable NETFILTER_XT_MATCH_RECENT \
+            --enable IP_SET
+
+          export PATH="$HOME/toolchains/neutron-clang/bin:$PATH"
+          make ARCH=arm64 CC=clang HOSTCC=gcc HOSTCXX=g++ olddefconfig
+
+          # Step B: Enable options that depend on BRIDGE, NF_TABLES, IP_SET, IP6_NF_NAT
+          ./scripts/config \
+            --enable BRIDGE_NETFILTER \
+            --enable IP6_NF_TARGET_MASQUERADE \
+            --enable NF_TABLES_INET \
+            --enable NF_TABLES_IPV4 \
+            --enable NF_TABLES_IPV6 \
+            --enable NFT_CT \
+            --enable NFT_NAT \
+            --enable NFT_MASQ \
+            --enable NFT_MASQ_IPV4 \
+            --enable NFT_REJECT \
+            --enable NFT_COMPAT \
+            --enable IP_SET_HASH_IP \
+            --enable IP_SET_HASH_NET \
+            --enable NETFILTER_XT_SET
+
+          make ARCH=arm64 CC=clang HOSTCC=gcc HOSTCXX=g++ olddefconfig
+
+          echo "=== Verifying Critical Config Flags ==="
+          for sym in SYSVIPC POSIX_MQUEUE IPC_NS USER_NS FHANDLE CGROUP_DEVICE CGROUP_PIDS CGROUP_NET_PRIO BRIDGE BRIDGE_NETFILTER NETFILTER_XT_MATCH_ADDRTYPE MACVLAN IP6_NF_NAT NF_NAT_IPV6; do
+            grep -E "^CONFIG_${sym}=y$" .config || { echo "ERROR: CONFIG_${sym} is NOT enabled!"; exit 1; }
+          done
+          grep -E "^CONFIG_(IP6_NF_TARGET_MASQUERADE|NF_TABLES|IP_SET|NETFILTER_XT_MATCH_MULTIPORT|NETFILTER_XT_MATCH_RECENT)=" .config || true
+
+      - name: Build kernel Image
+        run: |
+          cd kernel
+          export PATH="$HOME/toolchains/neutron-clang/bin:$PATH"
+          export ARCH=arm64
+          export KBUILD_BUILD_USER="m21vps"
+          export KBUILD_BUILD_HOST="github"
+
+          MAKE_ARGS=(
+            -j"$(nproc)"
+            ARCH=arm64
+            CC=clang
+            HOSTCC=gcc
+            HOSTCXX=g++
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+          )
+
+          if grep -qE '^(ifdef LLVM|ifneq \(\$\(LLVM\),)' Makefile; then
+            MAKE_ARGS+=(LLVM=1)
+            if grep -q "LLVM_IAS" Makefile; then
+              MAKE_ARGS+=(LLVM_IAS=1)
+            fi
+          else
+            MAKE_ARGS+=(
+              LD=ld.lld
+              AR=llvm-ar
+              NM=llvm-nm
+              OBJCOPY=llvm-objcopy
+              OBJDUMP=llvm-objdump
+              STRIP=llvm-strip
+            )
+          fi
+
+          echo "Running make with: ${MAKE_ARGS[*]}"
+          make "${MAKE_ARGS[@]}" Image
+          ls -lh arch/arm64/boot/Image
+
+      - name: Upload compiled kernel Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: m21-kernel-image
+          path: |
+            kernel/arch/arm64/boot/Image
+            kernel/.config
