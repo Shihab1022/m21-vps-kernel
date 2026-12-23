@@ -86,6 +86,7 @@ jobs:
       - name: Convert stock config and enable Droidspaces/Docker options
         run: |
           cd kernel
+          mkdir -p out
           python3 - << 'PY'
           raw = open("../m21_stock_config.txt", "rb").read()
           if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff") or b"\x00" in raw[:200]:
@@ -120,10 +121,12 @@ jobs:
             --enable NETFILTER_XT_MATCH_RECENT \
             --enable IP_SET
 
+          mv .config out/.config
           export PATH="$HOME/toolchains/neutron-clang/bin:$PATH"
-          make ARCH=arm64 CC=clang HOSTCC=gcc HOSTCXX=g++ olddefconfig
+          make O=out ARCH=arm64 CC=clang HOSTCC=gcc HOSTCXX=g++ olddefconfig
 
           # Step B: Enable options that depend on BRIDGE, NF_TABLES, IP_SET, IP6_NF_NAT
+          mv out/.config .config
           ./scripts/config \
             --enable BRIDGE_NETFILTER \
             --enable IP6_NF_TARGET_MASQUERADE \
@@ -140,13 +143,14 @@ jobs:
             --enable IP_SET_HASH_NET \
             --enable NETFILTER_XT_SET
 
-          make ARCH=arm64 CC=clang HOSTCC=gcc HOSTCXX=g++ olddefconfig
+          mv .config out/.config
+          make O=out ARCH=arm64 CC=clang HOSTCC=gcc HOSTCXX=g++ olddefconfig
 
           echo "=== Verifying Critical Config Flags ==="
           for sym in SYSVIPC POSIX_MQUEUE IPC_NS USER_NS FHANDLE CGROUP_DEVICE CGROUP_PIDS BRIDGE BRIDGE_NETFILTER NETFILTER_XT_MATCH_ADDRTYPE MACVLAN IP6_NF_NAT NF_NAT_IPV6; do
-            grep -E "^CONFIG_${sym}=y$" .config || { echo "ERROR: CONFIG_${sym} is NOT enabled!"; exit 1; }
+            grep -E "^CONFIG_${sym}=y$" out/.config || { echo "ERROR: CONFIG_${sym} is NOT enabled!"; exit 1; }
           done
-          grep -E "^CONFIG_(IP6_NF_TARGET_MASQUERADE|NF_TABLES|IP_SET|NETFILTER_XT_MATCH_MULTIPORT|NETFILTER_XT_MATCH_RECENT)=" .config || true
+          grep -E "^CONFIG_(IP6_NF_TARGET_MASQUERADE|NF_TABLES|IP_SET|NETFILTER_XT_MATCH_MULTIPORT|NETFILTER_XT_MATCH_RECENT)=" out/.config || true
 
       - name: Build kernel Image
         run: |
@@ -158,6 +162,7 @@ jobs:
 
           MAKE_ARGS=(
             -j"$(nproc)"
+            O=out
             ARCH=arm64
             CC=clang
             HOSTCC=gcc
@@ -184,12 +189,12 @@ jobs:
 
           echo "Running make with: ${MAKE_ARGS[*]}"
           make "${MAKE_ARGS[@]}" Image
-          ls -lh arch/arm64/boot/Image
+          ls -lh out/arch/arm64/boot/Image
 
       - name: Upload compiled kernel Image
         uses: actions/upload-artifact@v4
         with:
           name: m21-kernel-image
           path: |
-            kernel/arch/arm64/boot/Image
-            kernel/.config
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/.config
